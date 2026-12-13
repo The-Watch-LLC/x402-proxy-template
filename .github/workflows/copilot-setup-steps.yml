@@ -1,0 +1,166 @@
+name: Copilot Setup Steps
+
+# Prepares the GitHub Copilot cloud agent environment for The Watch's first-party MCP servers:
+# toolchains (npx, uvx, dnx) plus keyless, read-only cloud sign-in through OpenID Connect.
+# Each cloud sign-in runs only when its identity is configured as an Agents secret or variable
+# (organization or repository level). Managed by The-Watch-LLC/.github-private
+# (templates/copilot-setup-steps.yml); change the template, not individual copies.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+jobs:
+  # The job must be named copilot-setup-steps for Copilot to pick it up.
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Cloud trust policies only accept tokens whose subject is repo:<owner>/<repo>:environment:copilot.
+    environment: copilot
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Node.js (npx MCP servers)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+
+      - name: Set up uv (uvx MCP servers)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up .NET 10 SDK (dnx MCP servers)
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.x
+
+      - name: Set up repository .NET SDK (global.json)
+        if: hashFiles('global.json') != ''
+        continue-on-error: true
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      # Agents secrets and variables reach setup steps as environment variables; Actions secrets and
+      # variables are accepted as a fallback so the workflow can be validated with a manual run.
+      - name: Resolve cloud identity configuration
+        shell: bash
+        env:
+          SECRET_AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          SECRET_AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          SECRET_AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          SECRET_AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          SECRET_AWS_REGION: ${{ secrets.AWS_REGION }}
+          SECRET_GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          SECRET_GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          SECRET_GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          VAR_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          VAR_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          VAR_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          VAR_AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          VAR_AWS_REGION: ${{ vars.AWS_REGION }}
+          VAR_GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          VAR_GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          VAR_GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AWS_ROLE_ARN AWS_REGION \
+                      GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT GCP_PROJECT_ID; do
+            secret_name="SECRET_${name}"
+            var_name="VAR_${name}"
+            value="${!name:-}"
+            [ -n "$value" ] || value="${!secret_name:-}"
+            [ -n "$value" ] || value="${!var_name:-}"
+            printf 'WATCH_%s=%s\n' "$name" "$value" >> "$GITHUB_ENV"
+          done
+
+      - name: Azure sign-in (OIDC, read-only)
+        id: azure
+        if: env.WATCH_AZURE_CLIENT_ID != '' && env.WATCH_AZURE_TENANT_ID != ''
+        continue-on-error: true
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ env.WATCH_AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.WATCH_AZURE_TENANT_ID }}
+          subscription-id: ${{ env.WATCH_AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: true
+
+      - name: AWS sign-in (OIDC, view-only)
+        id: aws
+        if: env.WATCH_AWS_ROLE_ARN != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.WATCH_AWS_ROLE_ARN }}
+          aws-region: ${{ env.WATCH_AWS_REGION || 'us-east-1' }}
+          role-session-name: copilot-${{ github.run_id }}
+          role-duration-seconds: 3600
+
+      # MCP servers start as separate processes; write the session to the default profile as well so
+      # every AWS SDK and CLI process finds it.
+      - name: Persist AWS session for MCP servers
+        if: steps.aws.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws configure set aws_access_key_id "$AWS_ACCESS_KEY_ID"
+          aws configure set aws_secret_access_key "$AWS_SECRET_ACCESS_KEY"
+          aws configure set aws_session_token "$AWS_SESSION_TOKEN"
+          aws configure set region "$AWS_REGION"
+
+      - name: Google Cloud sign-in (Workload Identity Federation, read-only)
+        id: gcp
+        if: env.WATCH_GCP_WORKLOAD_IDENTITY_PROVIDER != '' && env.WATCH_GCP_SERVICE_ACCOUNT != ''
+        continue-on-error: true
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.WATCH_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.WATCH_GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ env.WATCH_GCP_PROJECT_ID }}
+
+      - name: Set up gcloud CLI (gcloud MCP server)
+        if: steps.gcp.outcome == 'success'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          project_id: ${{ env.WATCH_GCP_PROJECT_ID }}
+
+      # The auth action writes its credential configuration into the workspace.
+      - name: Keep generated credential files out of commits
+        if: steps.gcp.outcome == 'success'
+        shell: bash
+        run: echo 'gha-creds-*.json' >> .git/info/exclude
+
+      - name: Report cloud identities
+        if: always()
+        shell: bash
+        env:
+          AZURE_OUTCOME: ${{ steps.azure.outcome }}
+          AWS_OUTCOME: ${{ steps.aws.outcome }}
+          GCP_OUTCOME: ${{ steps.gcp.outcome }}
+        run: |
+          set -uo pipefail
+          status=0
+          {
+            echo '### Copilot cloud identities'
+            echo
+            echo '| Cloud | Sign-in |'
+            echo '|---|---|'
+            echo "| Azure | ${AZURE_OUTCOME:-skipped} |"
+            echo "| AWS | ${AWS_OUTCOME:-skipped} |"
+            echo "| Google Cloud | ${GCP_OUTCOME:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$AZURE_OUTCOME" = success ]; then az account show --query '{tenantId:tenantId, user:user.type}' -o tsv || status=1; fi
+          if [ "$AWS_OUTCOME" = success ]; then aws sts get-caller-identity --query Arn --output text || status=1; fi
+          if [ "$GCP_OUTCOME" = success ]; then gcloud auth list --filter=status:ACTIVE --format='value(account)' || status=1; fi
+          for outcome in "$AZURE_OUTCOME" "$AWS_OUTCOME" "$GCP_OUTCOME"; do
+            [ "$outcome" != failure ] || status=1
+          done
+          exit "$status"

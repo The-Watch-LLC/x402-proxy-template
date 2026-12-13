@@ -1,0 +1,14 @@
+{
+  "extraKnownMarketplaces": {
+    "the-watch": {
+      "source": {
+        "source": "github",
+        "repo": "The-Watch-LLC/copilot-plugins"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "cloud-docs@the-watch": true
+  }
+}
